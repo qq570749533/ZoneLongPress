@@ -1,0 +1,9 @@
+## Theos ##
+.theos
+packages
+
+## macOS ##
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

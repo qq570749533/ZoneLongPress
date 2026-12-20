@@ -1,0 +1,9 @@
+Package: com.iosdump.zone.longpress
+Name: ZoneLongPress
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Description: Zone 长按切换壁纸 / 短按三态循环附加 Hook。
+Maintainer: iosdump
+Author: iosdump
+Section: Tweaks
+Depends: mobilesubstrate
