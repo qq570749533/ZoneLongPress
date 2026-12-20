@@ -5,34 +5,35 @@
 static NSString *const kZoneSuite          = @"com.iosdump.zoneprefs";
 static NSString *const kZoneReload         = @"com.iosdump.zoneprefs/ReloadPrefs";
 static NSString *const kZonePlist          = @"/var/mobile/Library/Preferences/com.iosdump.zoneprefs.plist";
-static NSString *const kZoneMediaFallback  = @"/var/mobile/Library/Preferences/com.iosdump.zone.media/Wallpapers";
-static NSString *const kModuleIdentifier   = @"com.iosdump.zonecc";
+static NSString *const kZoneMediaFallback   = @"/var/mobile/Library/Preferences/com.iosdump.zone.media/Wallpapers";
 static const void *kGestureAssocKey = &kGestureAssocKey;
 
 static id zone_ivar(id obj, const char *name);
 static UIViewController *zone_responderController(id v);
 static void zone_refreshButtonView(UIView *v, id module);
 
+#pragma mark - 偏好读写
+
 static CFStringRef zone_suite_cf(void) {
     return CFStringCreateWithCString(NULL, kZoneSuite.UTF8String, kCFStringEncodingUTF8);
 }
 
 static NSString *zone_currentPath(void) {
+    NSString *s = nil;
     CFStringRef suite = zone_suite_cf();
     CFTypeRef v = CFPreferencesCopyAppValue(CFSTR("ZonePath"), suite);
     CFRelease(suite);
-    NSString *s = nil;
     if (v) { s = (__bridge_transfer NSString *)v; }
     return s;
 }
 
 static bool zone_prefBool(NSString *key) {
+    bool r = false;
     CFStringRef suite = zone_suite_cf();
     CFPreferencesAppSynchronize(suite);
     CFTypeRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, suite);
-    CFRelease(suite);
-    bool r = false;
     if (v) { r = CFBooleanGetValue((CFBooleanRef)v); CFRelease(v); }
+    CFRelease(suite);
     return r;
 }
 
@@ -73,8 +74,8 @@ static NSString *zone_nextPath(void) {
     if (!dir || ![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
         dir = kZoneMediaFallback;
     }
-    NSError *err = nil;
-    NSArray *entries = [fm contentsOfDirectoryAtPath:dir error:&err] ?: @[];
+
+    NSArray *entries = [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[];
     NSMutableArray *dirs = [NSMutableArray array];
     for (NSString *n in entries) {
         if ([n hasPrefix:@"."]) continue;
@@ -91,7 +92,9 @@ static NSString *zone_nextPath(void) {
     return [dir stringByAppendingPathComponent:dirs[next]];
 }
 
-// 三态：静态 -> 视频 -> 关闭 -> 静态
+#pragma mark - 三态状态机
+
+// 静态 -> 视频 -> 关闭 -> 静态
 typedef NS_ENUM(NSInteger, ZoneState) {
     ZoneStateStatic = 0,
     ZoneStateVideo  = 1,
@@ -113,6 +116,8 @@ static void zone_cycleTap(void) {
     zone_setBool(@"VideoModeEnabled", vid);
 }
 
+#pragma mark - 手势处理
+
 @interface ZoneGestureHandler : NSObject
 + (instancetype)shared;
 - (void)handleTap:(UITapGestureRecognizer *)g;
@@ -121,10 +126,12 @@ static void zone_cycleTap(void) {
 
 @implementation ZoneGestureHandler
 + (instancetype)shared {
-    static id s; static dispatch_once_t t;
+    static ZoneGestureHandler *s;
+    static dispatch_once_t t;
     dispatch_once(&t, ^{ s = [self new]; });
     return s;
 }
+
 - (void)refreshModuleForView:(UIView *)v {
     @try {
         UIViewController *ctl = zone_responderController(v);
@@ -141,51 +148,65 @@ static void zone_cycleTap(void) {
             [module performSelector:@selector(refreshState)];
         }
         zone_refreshButtonView(v, module);
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
+
 - (void)handleTap:(UITapGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateEnded) return;
     @try {
         zone_cycleTap();
         [self refreshModuleForView:g.view];
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
+
 - (void)handleLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (zone_state() != ZoneStateStatic) return; // 仅静态状态下长按切包
     @try {
         NSString *p = zone_nextPath();
         if (p) zone_applyPath(p);
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
 @end
+
+#pragma mark - 模块图标 Hook
 
 static BOOL gIconHooked = NO;
 
 // 高亮只看总开关：静态/视频(Enabled=YES)都高亮，关闭(NO)不亮
-static BOOL zone_hook_isSelected(__unused id self, __unused SEL _cmd) {
+static BOOL zone_hook_isSelected(id self, SEL _cmd) {
     return zone_prefBool(@"Enabled");
 }
 
-// 直接用系统 API 造 SF Symbol，不复用原包私有取图方法（arm64e 下 performSelector 调原 imp 不稳、易返回空）
+// 直接用系统 API 造 SF Symbol，不复用原包私有取图方法（arm64e 下 performSelector 调原 imp 不稳、易返回空）。
+// 符号图按名缓存，避免按钮状态切换时重复离屏重绘。
 static UIImage *zone_symbolImage(NSString *name) {
     if (!name) return nil;
+    static NSMutableDictionary *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    UIImage *cached = cache[name];
+    if (cached) return cached;
+
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:26.0
                                                         weight:UIImageSymbolWeightMedium];
     UIImage *icon = [UIImage systemImageNamed:name withConfiguration:cfg];
     if (!icon) return nil;
+
     // 复刻原包 centeredImageWithSymbolName:：50x50 画布内把符号居中绘制，再转模板色
     CGSize canvas = CGSizeMake(50.0, 50.0);
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:canvas];
-    UIImage *centered = [renderer imageWithActions:^(UIGraphicsImageRendererContext * __unused ctx) {
+    UIImage *centered = [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
         CGSize isz = icon.size;
         CGRect rect = CGRectMake((canvas.width - isz.width) / 2.0,
                                  (canvas.height - isz.height) / 2.0,
                                  isz.width, isz.height);
         [icon drawInRect:rect];
     }];
-    return [centered imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    centered = [centered imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    cache[name] = centered;
+    return centered;
 }
 
 // 视频态胶片 film.fill；静态/关闭态手型 hand.tap
@@ -193,7 +214,7 @@ static NSString *zone_glyphName(void) {
     return zone_prefBool(@"VideoModeEnabled") ? @"film.fill" : @"hand.tap";
 }
 
-static UIImage *zone_hook_glyph(__unused id self, __unused SEL _cmd) {
+static UIImage *zone_hook_glyph(id self, SEL _cmd) {
     return zone_symbolImage(zone_glyphName());
 }
 
@@ -209,11 +230,11 @@ static void zone_tryHookModule(void) {
         Method mg = class_getInstanceMethod(cls, @selector(selectedIconGlyph));
         if (mg) method_setImplementation(mg, (IMP)zone_hook_glyph);
         gIconHooked = YES;
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
 
 // 用按钮真实 setter 同步普通图/选中图/选中态
-static void zone_applyButtonState(id btn, __unused id module) {
+static void zone_applyButtonState(id btn, id module) {
     @try {
         BOOL on = zone_prefBool(@"Enabled");
         UIImage *g = zone_symbolImage(zone_glyphName());
@@ -226,7 +247,7 @@ static void zone_applyButtonState(id btn, __unused id module) {
         if ([btn respondsToSelector:@selector(setSelected:)]) {
             [btn setValue:@(on) forKey:@"selected"];
         }
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
 
 // 递归找 CCUIButtonModuleView 并按当前状态同步
@@ -236,15 +257,17 @@ static void zone_refreshButtonView(UIView *v, id module) {
             zone_applyButtonState(v, module);
         }
         for (UIView *s in v.subviews) zone_refreshButtonView(s, module);
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
+
+#pragma mark - 视图扫描
 
 static id zone_ivar(id obj, const char *name) {
     @try {
         Ivar iv = class_getInstanceVariable([obj class], name);
         if (!iv) return nil;
         return object_getIvar(obj, iv);
-    } @catch (__unused NSException *e) { return nil; }
+    } @catch (...) { return nil; }
 }
 
 static UIViewController *zone_responderController(id v) {
@@ -263,9 +286,8 @@ static void zone_inspectContainer(UIView *v) {
     NSString *modClass = contentModule ? NSStringFromClass([contentModule class]) : @"-";
 
     BOOL hit = NO;
-    if (contentModule && [modClass containsString:@"ZoneCC"]) hit = YES;
-    if (ident && [[ident lowercaseString] containsString:@"zonecc"]) hit = YES;
-
+    if (contentModule && [modClass localizedCaseInsensitiveContainsString:@"ZoneCC"]) hit = YES;
+    if (ident && [ident localizedCaseInsensitiveContainsString:@"zonecc"]) hit = YES;
     if (!hit) return;
     if (objc_getAssociatedObject(v, kGestureAssocKey)) return;
 
@@ -296,14 +318,14 @@ static void zone_attach(void) {
                 for (UIView *s in v.subviews) [stack addObject:s];
             }
         }
-    } @catch (__unused NSException *e) {}
+    } @catch (...) {}
 }
 
 __attribute__((constructor)) static void zone_gesture_init(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         zone_tryHookModule();
         zone_attach();
-        [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull __unused t) {
+        [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(__unused NSTimer *t) {
             zone_tryHookModule();
             zone_attach();
         }];

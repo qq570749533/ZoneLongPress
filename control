@@ -1,8 +1,8 @@
 Package: com.iosdump.zone.longpress
-Name: ZoneLongPress
-Version: 1.0.0
+Name: 交互壁纸补丁
+Version: 1.0.1
 Architecture: iphoneos-arm64e
-Description: Zone 长按切换壁纸 / 短按三态循环附加 Hook。
+Description: 交互壁纸补丁：长按切换壁纸包，短按在静态/视频/关闭三态间循环。
 Maintainer: iosdump
 Author: iosdump
 Section: Tweaks

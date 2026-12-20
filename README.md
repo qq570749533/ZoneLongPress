@@ -1,9 +1,11 @@
-# ZoneLongPress
+# 交互壁纸补丁（ZoneLongPress）
 
 Zone 插件的**附加 Hook**，对应成品包内的 `ZoneLongPress.dylib`，负责控制中心 Zone 模块的手势交互：
 
 - **短按**：三态循环 —— 静态壁纸 → 视频壁纸 → 关闭 → 静态壁纸。
 - **长按**（仅静态态下生效）：在壁纸包目录内按名称排序循环切换下一个壁纸包。
+
+deb 显示名（control `Name`）：**交互壁纸补丁**；工程名与 dylib 名保留 `ZoneLongPress`。
 
 ## 文件
 
@@ -12,7 +14,7 @@ Zone 插件的**附加 Hook**，对应成品包内的 `ZoneLongPress.dylib`，�
 | `Tweak.x` | Hook 主源码（Objective-C++，ARC） |
 | `Makefile` | Theos 工程配置，注入 SpringBoard，双切片 arm64 + arm64e |
 | `ZoneLongPress.plist` | Substrate Filter，目标进程 `com.apple.springboard` |
-| `control` | deb 元数据 |
+| `control` | deb 元数据（包名 `com.iosdump.zone.longpress`，版本 1.0.1） |
 | `.github/workflows/build.yml` | GitHub Actions 编译出包 |
 
 ## 关键约定
