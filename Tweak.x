@@ -297,8 +297,11 @@ static void zone_refreshButtonView(UIView *v, id module) {
 
 static id zone_ivar(id obj, const char *name) {
     @try {
+        if (!obj) return nil;
         Ivar iv = class_getInstanceVariable([obj class], name);
         if (!iv) return nil;
+        const char *type = ivar_getTypeEncoding(iv);
+        if (!type || type[0] != '@') return nil;
         return object_getIvar(obj, iv);
     } @catch (...) { return nil; }
 }
