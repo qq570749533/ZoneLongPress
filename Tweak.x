@@ -347,13 +347,45 @@ static void zone_attach(void) {
     } @catch (...) {}
 }
 
+// 事件驱动补扫：视图进层级时触发；0.5s 节流，挂载标记去重，不重复挂手势。
+static NSTimeInterval gLastAttach = 0;
+static IMP g_o_didMove = NULL;
+
+static void zone_attachThrottled(void) {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (gLastAttach != 0 && now - gLastAttach < 0.5) return;
+    gLastAttach = now;
+    zone_attach();
+}
+
+static void zone_didMove(id self, SEL _cmd) {
+    if (g_o_didMove) ((void (*)(id, SEL))g_o_didMove)(self, _cmd);
+    @try {
+        if ([self window]) zone_attachThrottled();
+    } @catch (...) {}
+}
+
+static void zone_installViewHook(void) {
+    static BOOL done = NO;
+    if (done) return;
+    Class viewCls = objc_getClass("UIView");
+    if (!viewCls) return;
+    Method m = class_getInstanceMethod(viewCls, @selector(didMoveToWindow));
+    if (!m) return;
+    g_o_didMove = method_getImplementation(m);
+    class_replaceMethod(viewCls, @selector(didMoveToWindow), (IMP)zone_didMove, method_getTypeEncoding(m));
+    done = YES;
+}
+
 __attribute__((constructor)) static void zone_gesture_init(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         zone_tryHookModule();
+        zone_installViewHook();
         zone_attach();
-        [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(__unused NSTimer *t) {
-            zone_tryHookModule();
-            zone_attach();
-        }];
+        // 有限次兜底：覆盖模块/控制器晚加载；不再常驻轮询，后续由 didMoveToWindow 事件补扫。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_attach(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_attach(); });
     });
 }
