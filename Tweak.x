@@ -23,7 +23,10 @@ static NSString *zone_currentPath(void) {
     CFStringRef suite = zone_suite_cf();
     CFTypeRef v = CFPreferencesCopyAppValue(CFSTR("ZonePath"), suite);
     CFRelease(suite);
-    if (v) { s = (__bridge_transfer NSString *)v; }
+    if (v) {
+        if (CFGetTypeID(v) == CFStringGetTypeID()) { s = (__bridge_transfer NSString *)v; }
+        else { CFRelease(v); }
+    }
     return s;
 }
 
@@ -41,7 +44,10 @@ static bool zone_prefBool(NSString *key) {
     CFStringRef suite = zone_suite_cf();
     CFPreferencesAppSynchronize(suite);
     CFTypeRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, suite);
-    if (v) { r = CFBooleanGetValue((CFBooleanRef)v); CFRelease(v); }
+    if (v) {
+        if (CFGetTypeID(v) == CFBooleanGetTypeID()) { r = CFBooleanGetValue((CFBooleanRef)v); }
+        CFRelease(v);
+    }
     CFRelease(suite);
     if (!gPrefCache) gPrefCache = [NSMutableDictionary dictionary];
     gPrefCache[key] = @(r);
