@@ -27,13 +27,25 @@ static NSString *zone_currentPath(void) {
     return s;
 }
 
+// 布尔偏好短时缓存：按钮状态/图标回调不每帧同步读 CFPreferences；
+// 写盘后由 zone_setBool 失效。
+static NSMutableDictionary *gPrefCache = nil;
+static CFAbsoluteTime gPrefAt = 0;
 static bool zone_prefBool(NSString *key) {
     bool r = false;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gPrefCache && now - gPrefAt < 0.5) {
+        NSNumber *cached = gPrefCache[key];
+        if (cached) return cached.boolValue;
+    }
     CFStringRef suite = zone_suite_cf();
     CFPreferencesAppSynchronize(suite);
     CFTypeRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, suite);
     if (v) { r = CFBooleanGetValue((CFBooleanRef)v); CFRelease(v); }
     CFRelease(suite);
+    if (!gPrefCache) gPrefCache = [NSMutableDictionary dictionary];
+    gPrefCache[key] = @(r);
+    gPrefAt = now;
     return r;
 }
 
@@ -55,6 +67,8 @@ static void zone_setBool(NSString *key, bool val) {
     CFRelease(suite);
     zone_syncPlist(key, @(val));
     zone_postReload();
+    gPrefCache = nil;   // 写盘后失效偏好缓存，下次读到新值
+    gPrefAt = 0;
 }
 
 static void zone_applyPath(NSString *path) {
@@ -218,6 +232,19 @@ static UIImage *zone_hook_glyph(id self, SEL _cmd) {
     return zone_symbolImage(zone_glyphName());
 }
 
+static Class gBtnModuleCls = Nil;
+static Class gContainerCls = Nil;
+static Class ButtonModuleClass(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gBtnModuleCls = objc_getClass("CCUIButtonModuleView"); });
+    return gBtnModuleCls;
+}
+static Class ContainerClass(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gContainerCls = objc_getClass("CCUIContentModuleContainerView"); });
+    return gContainerCls;
+}
+
 static void zone_tryHookModule(void) {
     @try {
         if (gIconHooked) return;
@@ -253,7 +280,7 @@ static void zone_applyButtonState(id btn, id module) {
 // 递归找 CCUIButtonModuleView 并按当前状态同步
 static void zone_refreshButtonView(UIView *v, id module) {
     @try {
-        if ([NSStringFromClass([v class]) isEqualToString:@"CCUIButtonModuleView"]) {
+        if ([v class] == ButtonModuleClass()) {
             zone_applyButtonState(v, module);
         }
         for (UIView *s in v.subviews) zone_refreshButtonView(s, module);
@@ -311,8 +338,7 @@ static void zone_attach(void) {
             NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
             while (stack.count) {
                 UIView *v = stack.lastObject; [stack removeLastObject];
-                NSString *cn = NSStringFromClass([v class]);
-                if ([cn isEqualToString:@"CCUIContentModuleContainerView"]) {
+                if ([v class] == ContainerClass()) {
                     zone_inspectContainer(v);
                 }
                 for (UIView *s in v.subviews) [stack addObject:s];
