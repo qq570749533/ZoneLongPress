@@ -10,7 +10,7 @@ static const void *kGestureAssocKey = &kGestureAssocKey;
 
 static id zone_ivar(id obj, const char *name);
 static UIViewController *zone_responderController(id v);
-static void zone_refreshButtonView(UIView *v, id module);
+static void zone_refreshButtonView(UIView *v);
 
 #pragma mark - 偏好读写
 
@@ -167,7 +167,7 @@ static void zone_cycleTap(void) {
         } else if (module && [module respondsToSelector:@selector(refreshState)]) {
             [module performSelector:@selector(refreshState)];
         }
-        zone_refreshButtonView(v, module);
+        zone_refreshButtonView(v);
     } @catch (...) {}
 }
 
@@ -267,7 +267,7 @@ static void zone_tryHookModule(void) {
 }
 
 // 用按钮真实 setter 同步普通图/选中图/选中态
-static void zone_applyButtonState(id btn, id module) {
+static void zone_applyButtonState(id btn) {
     @try {
         BOOL on = zone_prefBool(@"Enabled");
         UIImage *g = zone_symbolImage(zone_glyphName());
@@ -284,12 +284,12 @@ static void zone_applyButtonState(id btn, id module) {
 }
 
 // 递归找 CCUIButtonModuleView 并按当前状态同步
-static void zone_refreshButtonView(UIView *v, id module) {
+static void zone_refreshButtonView(UIView *v) {
     @try {
         if ([v class] == ButtonModuleClass()) {
-            zone_applyButtonState(v, module);
+            zone_applyButtonState(v);
         }
-        for (UIView *s in v.subviews) zone_refreshButtonView(s, module);
+        for (UIView *s in v.subviews) zone_refreshButtonView(s);
     } @catch (...) {}
 }
 
@@ -377,8 +377,8 @@ static void zone_didMove(id self, SEL _cmd) {
 static void zone_installViewHook(void) {
     static BOOL done = NO;
     if (done) return;
-    Class viewCls = objc_getClass("UIView");
-    if (!viewCls) return;
+    Class viewCls = ContainerClass();
+    if (!viewCls) return;   // 容器类尚未加载，由 0.6s/1.6s 兜底回调重试挂载
     Method m = class_getInstanceMethod(viewCls, @selector(didMoveToWindow));
     if (!m) return;
     g_o_didMove = method_getImplementation(m);
@@ -391,10 +391,10 @@ __attribute__((constructor)) static void zone_gesture_init(void) {
         zone_tryHookModule();
         zone_installViewHook();
         zone_attach();
-        // 有限次兜底：覆盖模块/控制器晚加载；不再常驻轮询，后续由 didMoveToWindow 事件补扫。
+        // 有限次兜底：覆盖模块/控制器晚加载；不再常驻轮询，后续由容器 didMoveToWindow 事件补扫。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_attach(); });
+                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installViewHook(); zone_attach(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_attach(); });
+                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installViewHook(); zone_attach(); });
     });
 }

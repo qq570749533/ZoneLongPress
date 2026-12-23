@@ -1,6 +1,6 @@
 Package: com.iosdump.zone.longpress
 Name: 交互壁纸补丁
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm64e
 Description: 交互壁纸补丁：长按切换壁纸包，短按在静态/视频/关闭三态间循环。
 Maintainer: iosdump

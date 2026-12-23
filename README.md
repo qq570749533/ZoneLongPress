@@ -12,9 +12,9 @@ deb 显示名（control `Name`）：**交互壁纸补丁**；工程名与 dylib 
 | 文件 | 说明 |
 |---|---|
 | `Tweak.x` | Hook 主源码（Objective-C++，ARC） |
-| `Makefile` | Theos 工程配置，注入 SpringBoard，双切片 arm64 + arm64e |
+| `Makefile` | Theos 工程配置，注入 SpringBoard，单切片 arm64e |
 | `ZoneLongPress.plist` | Substrate Filter，目标进程 `com.apple.springboard` |
-| `control` | deb 元数据（包名 `com.iosdump.zone.longpress`，版本 1.0.1） |
+| `control` | deb 元数据（包名 `com.iosdump.zone.longpress`，版本 1.0.2） |
 | `.github/workflows/build.yml` | GitHub Actions 编译出包 |
 
 ## 关键约定
