@@ -2,6 +2,9 @@
 .theos
 packages
 
+## 本地备份 ##
+*.bak
+
 ## macOS ##
 .DS_Store
 .AppleDouble

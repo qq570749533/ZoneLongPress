@@ -1,12 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static NSString *const kZoneSuite          = @"com.iosdump.zoneprefs";
 static NSString *const kZoneReload         = @"com.iosdump.zoneprefs/ReloadPrefs";
 static NSString *const kZonePlist          = @"/var/mobile/Library/Preferences/com.iosdump.zoneprefs.plist";
 static NSString *const kZoneMediaFallback   = @"/var/mobile/Library/Preferences/com.iosdump.zone.media/Wallpapers";
-static const void *kGestureAssocKey = &kGestureAssocKey;
 
 static id zone_ivar(id obj, const char *name);
 static UIViewController *zone_responderController(id v);
@@ -136,59 +136,6 @@ static void zone_cycleTap(void) {
     zone_setBool(@"VideoModeEnabled", vid);
 }
 
-#pragma mark - 手势处理
-
-@interface ZoneGestureHandler : NSObject
-+ (instancetype)shared;
-- (void)handleTap:(UITapGestureRecognizer *)g;
-- (void)handleLongPress:(UILongPressGestureRecognizer *)g;
-@end
-
-@implementation ZoneGestureHandler
-+ (instancetype)shared {
-    static ZoneGestureHandler *s;
-    static dispatch_once_t t;
-    dispatch_once(&t, ^{ s = [self new]; });
-    return s;
-}
-
-- (void)refreshModuleForView:(UIView *)v {
-    @try {
-        UIViewController *ctl = zone_responderController(v);
-        id module = ctl ? zone_ivar(ctl, "_contentModule") : nil;
-        id contentVC = ctl ? zone_ivar(ctl, "_contentViewController") : nil;
-        if (contentVC) {
-            if ([contentVC respondsToSelector:@selector(refreshState)]) {
-                [contentVC performSelector:@selector(refreshState)];
-            }
-            if ([contentVC respondsToSelector:@selector(reconfigureView)]) {
-                [contentVC performSelector:@selector(reconfigureView)];
-            }
-        } else if (module && [module respondsToSelector:@selector(refreshState)]) {
-            [module performSelector:@selector(refreshState)];
-        }
-        zone_refreshButtonView(v);
-    } @catch (...) {}
-}
-
-- (void)handleTap:(UITapGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateEnded) return;
-    @try {
-        zone_cycleTap();
-        [self refreshModuleForView:g.view];
-    } @catch (...) {}
-}
-
-- (void)handleLongPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    if (zone_state() != ZoneStateStatic) return; // 仅静态状态下长按切包
-    @try {
-        NSString *p = zone_nextPath();
-        if (p) zone_applyPath(p);
-    } @catch (...) {}
-}
-@end
-
 #pragma mark - 模块图标 Hook
 
 static BOOL gIconHooked = NO;
@@ -239,16 +186,10 @@ static UIImage *zone_hook_glyph(id self, SEL _cmd) {
 }
 
 static Class gBtnModuleCls = Nil;
-static Class gContainerCls = Nil;
 static Class ButtonModuleClass(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ gBtnModuleCls = objc_getClass("CCUIButtonModuleView"); });
     return gBtnModuleCls;
-}
-static Class ContainerClass(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ gContainerCls = objc_getClass("CCUIContentModuleContainerView"); });
-    return gContainerCls;
 }
 
 static void zone_tryHookModule(void) {
@@ -293,17 +234,23 @@ static void zone_refreshButtonView(UIView *v) {
     } @catch (...) {}
 }
 
-#pragma mark - 视图扫描
+#pragma mark - 身份判定（只读）
 
 static id zone_ivar(id obj, const char *name) {
     @try {
         if (!obj) return nil;
-        Ivar iv = class_getInstanceVariable([obj class], name);
-        if (!iv) return nil;
-        const char *type = ivar_getTypeEncoding(iv);
-        if (!type || type[0] != '@') return nil;
-        return object_getIvar(obj, iv);
+        Class c = [obj class];
+        while (c) {
+            Ivar iv = class_getInstanceVariable(c, name);
+            if (iv) {
+                const char *type = ivar_getTypeEncoding(iv);
+                if (!type || type[0] != '@') return nil;
+                return object_getIvar(obj, iv);
+            }
+            c = class_getSuperclass(c);
+        }
     } @catch (...) { return nil; }
+    return nil;
 }
 
 static UIViewController *zone_responderController(id v) {
@@ -315,86 +262,123 @@ static UIViewController *zone_responderController(id v) {
     return nil;
 }
 
-static void zone_inspectContainer(UIView *v) {
-    NSString *ident = zone_ivar(v, "_moduleIdentifier");
-    UIViewController *ctl = zone_responderController(v);
-    id contentModule = ctl ? zone_ivar(ctl, "_contentModule") : nil;
-    NSString *modClass = contentModule ? NSStringFromClass([contentModule class]) : @"-";
-
-    BOOL hit = NO;
-    if (contentModule && [modClass localizedCaseInsensitiveContainsString:@"ZoneCC"]) hit = YES;
-    if (ident && [ident localizedCaseInsensitiveContainsString:@"zonecc"]) hit = YES;
-    if (!hit) return;
-    if (objc_getAssociatedObject(v, kGestureAssocKey)) return;
-
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-        initWithTarget:[ZoneGestureHandler shared] action:@selector(handleTap:)];
-    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
-        initWithTarget:[ZoneGestureHandler shared] action:@selector(handleLongPress:)];
-    lp.minimumPressDuration = 0.5;
-    lp.allowableMovement = 10;
-
-    objc_setAssociatedObject(v, kGestureAssocKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [v addGestureRecognizer:tap];
-    [v addGestureRecognizer:lp];
+// 窄命中：只认 Zone 实体前缀（module/contentVC/ident/VC 类名任一），
+// 不宽泛匹配 "zone"，避免误碰 TimeZone / CKRecordZone 等无关类。
+static BOOL zone_nameHit(NSString *s) {
+    if (!s) return NO;
+    NSString *l = s.lowercaseString;
+    return [l containsString:@"zonecc"] || [l containsString:@"zonevideo"] ||
+           [l containsString:@"zonepackage"] || [l containsString:@"zonecall"] ||
+           [l containsString:@"zonerender"] || [l containsString:@"zoneengine"];
 }
 
-static void zone_attach(void) {
+// 沿 responder 链判定当前对象所属模块是否 Zone（只读，不读未校验类型的 ivar）
+static BOOL zone_moduleIsZone(id responder) {
     @try {
-        UIApplication *app = [UIApplication sharedApplication];
-        NSArray *wins = app.windows ?: @[];
-        for (UIWindow *w in wins) {
-            NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
-            while (stack.count) {
-                UIView *v = stack.lastObject; [stack removeLastObject];
-                if ([v class] == ContainerClass()) {
-                    zone_inspectContainer(v);
-                }
-                for (UIView *s in v.subviews) [stack addObject:s];
+        id r = responder;
+        while (r) {
+            if ([r isKindOfClass:[UIViewController class]]) {
+                if (zone_nameHit(NSStringFromClass([r class]))) return YES;
+                id cm = zone_ivar(r, "_contentModule");
+                id m = zone_ivar(r, "_module");
+                if (cm && zone_nameHit(NSStringFromClass([cm class]))) return YES;
+                if (m && zone_nameHit(NSStringFromClass([m class]))) return YES;
+            }
+            r = [r nextResponder];
+        }
+    } @catch (...) {}
+    return NO;
+}
+
+static UIView *zone_rootView(id self) {
+    @try {
+        if ([self isKindOfClass:[UIViewController class]]) return ((UIViewController *)self).view;
+        if ([self isKindOfClass:[UIView class]]) return (UIView *)self;
+        UIViewController *ctl = zone_responderController(self);
+        return ctl.view;
+    } @catch (...) {}
+    return nil;
+}
+
+#pragma mark - 原生入口 Hook（不依赖自建手势）
+
+static IMP origZoneTap = NULL;
+static IMP origZoneTb = NULL;
+static BOOL gTapHooked = NO;
+static BOOL gTbHooked = NO;
+static BOOL gInZoneTap = NO;
+
+// 触摸计时：buttonTapped 到来时回查距 began 的 elapsed 区分单击/长按。
+// 真机实测：单击 held≈0.04s，长按 held≈0.6~1.25s，0.30s 阈值稳稳分开。
+static CFAbsoluteTime gTouchBeganAt = 0;
+#define ZONE_LONGPRESS_ELAPSED 0.30
+
+static void zone_tb_hook(id self, SEL _cmd, NSSet *touches, UIEvent *e) {
+    if (origZoneTb) ((void (*)(id, SEL, NSSet *, UIEvent *))origZoneTb)(self, _cmd, touches, e);
+    @try {
+        if (!zone_moduleIsZone(self)) return;
+        gTouchBeganAt = CFAbsoluteTimeGetCurrent();
+    } @catch (...) {}
+}
+
+// 单击跑三态循环；长按（elapsed≥阈值）激活态切壁纸包，不跑三态。
+// 原生 toggle 会回写 VideoModeEnabled，与补丁三态冲突，故 Zone 命中时不调 orig。
+static void zone_buttonTapped_hook(id self, SEL _cmd, id a, id b) {
+    if (!zone_moduleIsZone(self)) {
+        if (origZoneTap) ((void (*)(id, SEL, id, id))origZoneTap)(self, _cmd, a, b);
+        return;
+    }
+    if (gInZoneTap) return;
+    gInZoneTap = YES;
+    @try {
+        ZoneState zs = zone_state();
+        double elapsed = gTouchBeganAt > 0 ? CFAbsoluteTimeGetCurrent() - gTouchBeganAt : 0;
+        if (elapsed >= ZONE_LONGPRESS_ELAPSED) {
+            if (zs != ZoneStateOff) {   // 关闭态（壁纸未显示）不切包
+                NSString *p = zone_nextPath();
+                if (p) zone_applyPath(p);
+            }
+        } else {
+            zone_cycleTap();
+            zone_refreshButtonView(zone_rootView(self));
+        }
+    } @catch (...) {}
+    gInZoneTap = NO;
+}
+
+static void zone_installEntryHooks(void) {
+    @try {
+        if (!gTapHooked) {
+            Class c = objc_getClass("CCUIToggleViewController");
+            Method m = c ? class_getInstanceMethod(c, @selector(buttonTapped:forEvent:)) : NULL;
+            if (m) {
+                origZoneTap = method_getImplementation(m);
+                class_replaceMethod(c, @selector(buttonTapped:forEvent:),
+                                    (IMP)zone_buttonTapped_hook, method_getTypeEncoding(m));
+                gTapHooked = YES;
+            }
+        }
+        if (!gTbHooked) {
+            Class c = objc_getClass("CCUIButtonModuleView");
+            Method mb = c ? class_getInstanceMethod(c, @selector(touchesBegan:withEvent:)) : NULL;
+            if (mb) {
+                origZoneTb = method_getImplementation(mb);
+                class_replaceMethod(c, @selector(touchesBegan:withEvent:),
+                                    (IMP)zone_tb_hook, method_getTypeEncoding(mb));
+                gTbHooked = YES;
             }
         }
     } @catch (...) {}
 }
 
-// 事件驱动补扫：视图进层级时触发；0.5s 节流，挂载标记去重，不重复挂手势。
-static NSTimeInterval gLastAttach = 0;
-static IMP g_o_didMove = NULL;
-
-static void zone_attachThrottled(void) {
-    NSTimeInterval now = CACurrentMediaTime();
-    if (gLastAttach != 0 && now - gLastAttach < 0.5) return;
-    gLastAttach = now;
-    zone_attach();
-}
-
-static void zone_didMove(id self, SEL _cmd) {
-    if (g_o_didMove) ((void (*)(id, SEL))g_o_didMove)(self, _cmd);
-    @try {
-        if ([self window]) zone_attachThrottled();
-    } @catch (...) {}
-}
-
-static void zone_installViewHook(void) {
-    static BOOL done = NO;
-    if (done) return;
-    Class viewCls = ContainerClass();
-    if (!viewCls) return;   // 容器类尚未加载，由 0.6s/1.6s 兜底回调重试挂载
-    Method m = class_getInstanceMethod(viewCls, @selector(didMoveToWindow));
-    if (!m) return;
-    g_o_didMove = method_getImplementation(m);
-    class_replaceMethod(viewCls, @selector(didMoveToWindow), (IMP)zone_didMove, method_getTypeEncoding(m));
-    done = YES;
-}
-
-__attribute__((constructor)) static void zone_gesture_init(void) {
+__attribute__((constructor)) static void zone_init(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         zone_tryHookModule();
-        zone_installViewHook();
-        zone_attach();
-        // 有限次兜底：覆盖模块/控制器晚加载；不再常驻轮询，后续由容器 didMoveToWindow 事件补扫。
+        zone_installEntryHooks();
+        // 有限次兜底：覆盖模块/控制器晚加载；不常驻轮询。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installViewHook(); zone_attach(); });
+                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installEntryHooks(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installViewHook(); zone_attach(); });
+                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installEntryHooks(); });
     });
 }

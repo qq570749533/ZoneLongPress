@@ -1,7 +1,14 @@
 name: Build ZoneLongPress
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+  THEOS: ${{ github.workspace }}/theos
+
 on:
   push:
+    branches: [ main ]
+    tags: [ v* ]
   workflow_dispatch:
 
 concurrency:
@@ -10,47 +17,72 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    name: Build (intel, 免 brew)
+    runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: 安装工具链
+      - name: Setup Environment
         run: |
-          brew install ldid dpkg xz
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "THEOS_IGNORE_PARALLEL_BUILDING_NOTICE=yes" >> "$HOME/.theosrc"
 
-      - name: 准备 Theos
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS SDK (iPhoneOS 16.5)
         run: |
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
-          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
-          mkdir -p "$HOME/theos/sdks"
-          cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
-          ls "$HOME/theos/sdks"
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          if [ -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            echo "iPhoneOS16.5.sdk already present"
+            exit 0
+          fi
+          SDK_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$SDK_STAGE"' EXIT
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$SDK_STAGE/sdks"
+          git -C "$SDK_STAGE/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          cp -R "$SDK_STAGE/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          ls -1 "$THEOS/sdks"
 
-      - name: 编译打包
+      - name: Build Package
         run: |
-          make clean || true
-          make package FINALPACKAGE=1
+          set -euo pipefail
+          make clean THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          make all THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          make stage THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          sh scripts/pack-deb.sh
 
-      - name: 规范签名（SHA256 ad-hoc，仅 dylib）
+      - name: 校验架构（arm64e）
         run: |
-          DYLIB=.theos/_/Library/MobileSubstrate/DynamicLibraries/ZoneLongPress.dylib
-          strip -x "$DYLIB" || true
-          codesign -f -s - --digest-algorithm sha256 -i ZoneLongPress.dylib "$DYLIB"
-          codesign -dv --verbose=2 "$DYLIB" 2>&1 | head -12
+          DYLIB=$(find .theos/_ -name 'ZoneLongPress.dylib' | head -1)
+          echo "dylib: $DYLIB"
+          python3 - "$DYLIB" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read()
+          magic = struct.unpack('<I', d[:4])[0]
+          if magic == 0xcafebabe:
+              n = struct.unpack('>I', d[4:8])[0]; off = 8
+              for i in range(n):
+                  ct, cs, o, s, al = struct.unpack('>iiiii', d[off:off+20]); off += 20
+                  print('slice cputype 0x%x cpusub 0x%x' % (ct & 0xffffffff, cs & 0xffffffff))
+              ct &= 0xffffffff
+          else:
+              m, ct, cs = struct.unpack('<Iii', d[:12]); ct &= 0xffffffff
+              print('thin cputype 0x%x cpusub 0x%x' % (ct, cs & 0xffffffff))
+          assert ct == 0x100000c, 'not arm64e'
+          print('arm64e OK')
+          PY
 
-      - name: 用 xz -9 重新压缩
-        run: |
-          DEB=$(ls packages/*.deb | head -1)
-          dpkg-deb --root-owner-group -Zxz -z9 -b .theos/_ "${DEB%.deb}-xz.deb"
-          rm -f "$DEB"
-          dpkg-deb -c "${DEB%.deb}-xz.deb"
-          ls -la packages/
-
-      - name: 取出产物
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ZoneLongPress-deb
           path: packages/*.deb
+          if-no-files-found: error
