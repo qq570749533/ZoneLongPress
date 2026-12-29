@@ -34,9 +34,10 @@ chmod 0755 "$WORK/root/DEBIAN"
 chmod 0644 "$WORK/root/DEBIAN/control"
 
 # ad-hoc 重签 dylib（系统 codesign，sha256）
-find "$WORK/root" -name '*.dylib' -type f | while read -r f; do
-    codesign -f -s - --digest-algorithm sha256 -i "$(basename "$f")" "$f" >/dev/null 2>&1 || echo "签名失败: $f"
-done
+find "$WORK/root" -name '*.dylib' -type f > "$WORK/dylibs.txt"
+while read -r f; do
+    codesign -f -s - --digest-algorithm sha256 -i "$(basename "$f")" "$f" || { echo "签名失败: $f"; exit 1; }
+done < "$WORK/dylibs.txt"
 
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then
     TAR_OWN="--owner=0 --group=0"

@@ -30,29 +30,43 @@ static NSString *zone_currentPath(void) {
     return s;
 }
 
-// 布尔偏好短时缓存：按钮状态/图标回调不每帧同步读 CFPreferences；
-// 写盘后由 zone_setBool 失效。
-static NSMutableDictionary *gPrefCache = nil;
-static CFAbsoluteTime gPrefAt = 0;
+// 布尔偏好短时缓存：每 key 独立时间戳（旧版单时间戳多 key 共用，交替读可无限 stale），
+// 字典读写加锁（回调线程不保证主线程）；写盘后失效。
+static NSMutableDictionary *gPrefCache = nil;   // key -> @[NSNumber value, NSNumber time]
+static NSLock *gPrefLock = nil;
 static bool zone_prefBool(NSString *key) {
-    bool r = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gPrefLock = [[NSLock alloc] init]; gPrefCache = [NSMutableDictionary dictionary]; });
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (gPrefCache && now - gPrefAt < 0.5) {
-        NSNumber *cached = gPrefCache[key];
-        if (cached) return cached.boolValue;
+    [gPrefLock lock];
+    NSArray *entry = gPrefCache[key];
+    if (entry && now - [entry[1] doubleValue] < 0.5) {
+        bool cached = [entry[0] boolValue];
+        [gPrefLock unlock];
+        return cached;
     }
+    [gPrefLock unlock];
+    bool r = false;
     CFStringRef suite = zone_suite_cf();
     CFPreferencesAppSynchronize(suite);
     CFTypeRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, suite);
     if (v) {
         if (CFGetTypeID(v) == CFBooleanGetTypeID()) { r = CFBooleanGetValue((CFBooleanRef)v); }
+        else if (CFGetTypeID(v) == CFNumberGetTypeID()) { r = [(__bridge NSNumber *)v boolValue]; }
         CFRelease(v);
     }
     CFRelease(suite);
-    if (!gPrefCache) gPrefCache = [NSMutableDictionary dictionary];
-    gPrefCache[key] = @(r);
-    gPrefAt = now;
+    [gPrefLock lock];
+    gPrefCache[key] = @[@(r), @(now)];
+    [gPrefLock unlock];
     return r;
+}
+
+static void zone_prefCacheInvalidate(void) {
+    if (!gPrefLock) return;
+    [gPrefLock lock];
+    [gPrefCache removeAllObjects];
+    [gPrefLock unlock];
 }
 
 static void zone_syncPlist(NSString *key, id value) {
@@ -66,15 +80,21 @@ static void zone_postReload(void) {
                                           (__bridge CFStringRef)kZoneReload, NULL, NULL, false);
 }
 
-static void zone_setBool(NSString *key, bool val) {
+// 两 key 一次批量写：一次 CFPreferences 同步、一次 plist 读改写、一次通知，
+// 避免三态切换中间态可见 + 通知发两遍。
+static void zone_setBools(NSDictionary<NSString *, NSNumber *> *kv) {
     CFStringRef suite = zone_suite_cf();
-    CFPreferencesSetAppValue((__bridge CFStringRef)key, val ? kCFBooleanTrue : kCFBooleanFalse, suite);
+    for (NSString *key in kv) {
+        CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                                 kv[key].boolValue ? kCFBooleanTrue : kCFBooleanFalse, suite);
+    }
     CFPreferencesAppSynchronize(suite);
     CFRelease(suite);
-    zone_syncPlist(key, @(val));
+    NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithContentsOfFile:kZonePlist] ?: [NSMutableDictionary dictionary];
+    [dict addEntriesFromDictionary:kv];
+    [dict writeToFile:kZonePlist atomically:YES];
     zone_postReload();
-    gPrefCache = nil;   // 写盘后失效偏好缓存，下次读到新值
-    gPrefAt = 0;
+    zone_prefCacheInvalidate();
 }
 
 static void zone_applyPath(NSString *path) {
@@ -132,8 +152,7 @@ static void zone_cycleTap(void) {
     if (s == ZoneStateStatic)     { en = true;  vid = true;  } // 静态 -> 视频
     else if (s == ZoneStateVideo) { en = false; vid = false; } // 视频 -> 关闭
     else                          { en = true;  vid = false; } // 关闭 -> 静态
-    zone_setBool(@"Enabled", en);
-    zone_setBool(@"VideoModeEnabled", vid);
+    zone_setBools(@{@"Enabled": @(en), @"VideoModeEnabled": @(vid)});
 }
 
 #pragma mark - 模块图标 Hook
@@ -187,23 +206,35 @@ static UIImage *zone_hook_glyph(id self, SEL _cmd) {
 
 static Class gBtnModuleCls = Nil;
 static Class ButtonModuleClass(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ gBtnModuleCls = objc_getClass("CCUIButtonModuleView"); });
+    if (!gBtnModuleCls) gBtnModuleCls = objc_getClass("CCUIButtonModuleView"); // 失败不缓存，晚加载可补
     return gBtnModuleCls;
 }
 
+// 装钩子：方法是继承来的（与超类 IMP 相同）时用 class_addMethod 只垫到 ZoneCCModule 本类，
+// 不改超类实现，避免污染全部 CC 开关模块；本类自有方法才 method_setImplementation。
+static BOOL zone_installOnClass(Class cls, SEL sel, IMP imp) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    Class superCls = class_getSuperclass(cls);
+    Method sm = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
+    if (sm && method_getImplementation(sm) == method_getImplementation(m)) {
+        return class_addMethod(cls, sel, imp, method_getTypeEncoding(m));
+    }
+    method_setImplementation(m, imp);
+    return YES;
+}
+
+static BOOL gHookedSel = NO, gHookedGlyph = NO, gHookedSelGlyph = NO;
 static void zone_tryHookModule(void) {
     @try {
         if (gIconHooked) return;
         Class cls = objc_getClass("ZoneCCModule");
         if (!cls) return;
-        Method ms = class_getInstanceMethod(cls, @selector(isSelected));
-        if (ms) method_setImplementation(ms, (IMP)zone_hook_isSelected);
-        Method mi = class_getInstanceMethod(cls, @selector(iconGlyph));
-        if (mi) method_setImplementation(mi, (IMP)zone_hook_glyph);
-        Method mg = class_getInstanceMethod(cls, @selector(selectedIconGlyph));
-        if (mg) method_setImplementation(mg, (IMP)zone_hook_glyph);
-        gIconHooked = YES;
+        if (!gHookedSel)      gHookedSel      = zone_installOnClass(cls, @selector(isSelected), (IMP)zone_hook_isSelected);
+        if (!gHookedGlyph)    gHookedGlyph    = zone_installOnClass(cls, @selector(iconGlyph), (IMP)zone_hook_glyph);
+        if (!gHookedSelGlyph) gHookedSelGlyph = zone_installOnClass(cls, @selector(selectedIconGlyph), (IMP)zone_hook_glyph);
+        // 全部成功才置总标志；缺失的方法由后续有限重试补装
+        gIconHooked = gHookedSel && gHookedGlyph && gHookedSelGlyph;
     } @catch (...) {}
 }
 
@@ -375,10 +406,10 @@ __attribute__((constructor)) static void zone_init(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         zone_tryHookModule();
         zone_installEntryHooks();
-        // 有限次兜底：覆盖模块/控制器晚加载；不常驻轮询。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installEntryHooks(); });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installEntryHooks(); });
+        // 有限次兜底：覆盖模块/控制器晚加载（Zone 模块可能晚于 1.6s）；不常驻轮询。
+        for (NSNumber *d in @[@0.6, @1.6, @3.0, @6.0, @12.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ zone_tryHookModule(); zone_installEntryHooks(); });
+        }
     });
 }
