@@ -1,4 +1,16 @@
-# 交互壁纸补丁（ZoneLongPress）
+# 交互壁纸补丁
+
+交互壁纸补丁：Zone 长按切换壁纸包，短按静态/视频/关闭三态循环（thin arm64e / RootHide）
+
+## 基本信息
+
+- 包名：`com.iosdump.zone.longpress`
+- 当前版本：`1.2.1`
+- 架构：`iphoneos-arm64e`
+- 依赖：`firmware (>= 15.0)`
+- 构建：GitHub Actions，Intel 免 brew（macos-15-intel）
+
+## 详细说明
 
 Zone 插件的**附加 Hook**，对应成品包内的 `ZoneLongPress.dylib`，负责控制中心 Zone 模块的手势交互：
 
